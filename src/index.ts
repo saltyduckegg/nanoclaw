@@ -4,6 +4,7 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   WASocket
 } from '@whiskeysockets/baileys';
+import { Client, GatewayIntentBits, TextChannel, Message as DiscordMessage, Events } from 'discord.js';
 import pino from 'pino';
 import { exec, execSync } from 'child_process';
 import fs from 'fs';
@@ -11,6 +12,7 @@ import path from 'path';
 
 import {
   ASSISTANT_NAME,
+  DISCORD_TOKEN,
   POLL_INTERVAL,
   STORE_DIR,
   DATA_DIR,
@@ -33,10 +35,25 @@ const logger = pino({
 });
 
 let sock: WASocket;
+let discordClient: Client | null = null;
 let lastTimestamp = '';
 let sessions: Session = {};
 let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
+let servicesStarted = false;
+
+async function startServices(): Promise<void> {
+  if (servicesStarted) return;
+  servicesStarted = true;
+
+  startSchedulerLoop({
+    sendMessage,
+    registeredGroups: () => registeredGroups,
+    getSessions: () => sessions
+  });
+  startIpcWatcher();
+  startMessageLoop();
+}
 
 async function setTyping(jid: string, isTyping: boolean): Promise<void> {
   try {
@@ -119,7 +136,7 @@ function getAvailableGroups(): AvailableGroup[] {
   const registeredJids = new Set(Object.keys(registeredGroups));
 
   return chats
-    .filter(c => c.jid !== '__group_sync__' && c.jid.endsWith('@g.us'))
+    .filter(c => c.jid !== '__group_sync__' && (c.jid.endsWith('@g.us') || c.jid.startsWith('discord:')))
     .map(c => ({
       jid: c.jid,
       name: c.name,
@@ -214,9 +231,33 @@ async function runAgent(group: RegisteredGroup, prompt: string, chatJid: string)
 }
 
 async function sendMessage(jid: string, text: string): Promise<void> {
+  if (jid.startsWith('discord:')) {
+    if (!discordClient) {
+      logger.error({ jid }, 'Discord client not initialized');
+      return;
+    }
+    const channelId = jid.split(':')[1];
+    try {
+      const channel = await discordClient.channels.fetch(channelId);
+      if (channel?.isTextBased()) {
+        await (channel as TextChannel).send(text);
+        logger.info({ jid, length: text.length }, 'Discord message sent');
+      } else {
+        logger.error({ jid }, 'Discord channel not found or not text-based');
+      }
+    } catch (err) {
+      logger.error({ jid, err }, 'Failed to send Discord message');
+    }
+    return;
+  }
+
   try {
-    await sock.sendMessage(jid, { text });
-    logger.info({ jid, length: text.length }, 'Message sent');
+    if (sock) {
+      await sock.sendMessage(jid, { text });
+      logger.info({ jid, length: text.length }, 'Message sent');
+    } else {
+      logger.error({ jid }, 'WhatsApp socket not initialized');
+    }
   } catch (err) {
     logger.error({ jid, err }, 'Failed to send message');
   }
@@ -515,13 +556,8 @@ async function connectWhatsApp(): Promise<void> {
       setInterval(() => {
         syncGroupMetadata().catch(err => logger.error({ err }, 'Periodic group sync failed'));
       }, GROUP_SYNC_INTERVAL_MS);
-      startSchedulerLoop({
-        sendMessage,
-        registeredGroups: () => registeredGroups,
-        getSessions: () => sessions
-      });
-      startIpcWatcher();
-      startMessageLoop();
+
+      startServices();
     }
   });
 
@@ -539,8 +575,19 @@ async function connectWhatsApp(): Promise<void> {
       storeChatMetadata(chatJid, timestamp);
 
       // Only store full message content for registered groups
-      if (registeredGroups[chatJid]) {
-        storeMessage(msg, chatJid, msg.key.fromMe || false, msg.pushName || undefined);
+      if (registeredGroups[chatJid] && msg.key.id) {
+        const content =
+          msg.message?.conversation ||
+          msg.message?.extendedTextMessage?.text ||
+          msg.message?.imageMessage?.caption ||
+          msg.message?.videoMessage?.caption ||
+          '';
+
+        const sender = msg.key.participant || msg.key.remoteJid || '';
+        const senderName = msg.pushName || sender.split('@')[0];
+        const isFromMe = msg.key.fromMe || false;
+
+        storeMessage(msg.key.id, chatJid, sender, senderName, content, timestamp, isFromMe);
       }
     }
   });
@@ -598,12 +645,57 @@ function ensureContainerSystemRunning(): void {
   }
 }
 
+async function connectDiscord(): Promise<void> {
+  if (!DISCORD_TOKEN) {
+    logger.info('No DISCORD_TOKEN provided, skipping Discord connection');
+    return;
+  }
+
+  discordClient = new Client({
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.MessageContent,
+    ]
+  });
+
+  discordClient.once(Events.ClientReady, c => {
+    logger.info(`Discord Ready! Logged in as ${c.user.tag}`);
+    startServices();
+  });
+
+  discordClient.on(Events.MessageCreate, async (message: DiscordMessage) => {
+    if (message.author.bot) return;
+
+    const chatJid = `discord:${message.channelId}`;
+    const timestamp = message.createdAt.toISOString();
+    const sender = `discord:${message.author.id}`;
+    const senderName = message.author.username;
+    const content = message.content;
+    const isFromMe = message.author.id === discordClient?.user?.id;
+
+    // Always store chat metadata
+    storeChatMetadata(chatJid, timestamp);
+
+    // Only store full message content for registered groups
+    if (registeredGroups[chatJid]) {
+        storeMessage(message.id, chatJid, sender, senderName, content, timestamp, isFromMe);
+    }
+  });
+
+  try {
+    await discordClient.login(DISCORD_TOKEN);
+  } catch (err) {
+    logger.error({ err }, 'Failed to login to Discord');
+  }
+}
+
 async function main(): Promise<void> {
   ensureContainerSystemRunning();
   initDatabase();
   logger.info('Database initialized');
   loadState();
-  await connectWhatsApp();
+  await Promise.all([connectWhatsApp(), connectDiscord()]);
 }
 
 main().catch(err => {
